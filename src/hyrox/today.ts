@@ -3,12 +3,31 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import type express from "express";
 import { telegramRequest } from "../services/telegram-client.js";
+import { kvGet, kvSet } from "./store.js";
+import {
+  WhoopAuthError,
+  ZONE_EMOJI,
+  connectedChats,
+  createConnectLink,
+  disconnect,
+  getWhoopDay,
+  isConnected,
+  publicBaseUrl,
+  registerWhoopRoutes,
+  whoopConfigured,
+  whoopHeadline,
+  whoopReport,
+  type WhoopDay
+} from "./whoop.js";
 
 /**
  * Hyrox Men Open Doubles 11.02.2027 — программа на день по команде /today.
  *
  * Telegram присылает входящие сообщения на POST /telegram/webhook (webhook),
  * сервер отвечает текстом тренировки из hyrox_plan.json (лежит в корне репозитория).
+ * WHOOP (whoop.ts): /today показывает Recovery и выделяет подходящий вариант из блока
+ * «По Recovery», /whoop — показатели, утреннее сообщение — GET /hyrox/morning.
+ *
  * Webhook регистрируется автоматически при старте, если Render задал RENDER_EXTERNAL_URL
  * (или задан PUBLIC_URL). Отключить: HYROX_WEBHOOK=off.
  *
@@ -88,19 +107,89 @@ export function getDayText(offsetDays = 0): string {
 
 const HELP =
   "Привет! Я присылаю программу подготовки к Hyrox Doubles 11.02.\n\n" +
-  "/today — тренировка на сегодня\n" +
-  "/tomorrow — тренировка на завтра";
+  "/today — тренировка на сегодня (с учётом WHOOP Recovery)\n" +
+  "/tomorrow — тренировка на завтра\n" +
+  "/whoop — Recovery, HRV, пульс покоя, сон\n" +
+  "/whoop_connect — подключить WHOOP\n" +
+  "/whoop_disconnect — отключить WHOOP";
 
 interface TgUpdate {
   message?: { chat: { id: number }; text?: string };
 }
 
-function replyFor(text: string): string | null {
+/**
+ * Выделяет в блоке «По Recovery» строку, которая подходит под сегодняшнюю зону.
+ * Строки в плане начинаются с эмодзи зон: «🟢 …», «🟢🟡 …», «🔴 …».
+ */
+export function highlightZone(text: string, d: WhoopDay): string {
+  if (!d.fresh || !d.zone) return text;
+  const emoji = ZONE_EMOJI[d.zone];
+  const lines = text.split("\n");
+  const start = lines.findIndex((l) => l.includes("По Recovery"));
+  if (start === -1) return text;
+  for (let i = start + 1; i < lines.length; i++) {
+    const m = lines[i].match(/^((?:🟢|🟡|🔴)+)\s*(.*)$/u);
+    if (!m) {
+      if (lines[i].trim() === "") break;
+      continue;
+    }
+    if (m[1].includes(emoji)) {
+      lines[i] = `👉 <b>${m[1]} ${m[2]}</b>`;
+      break;
+    }
+  }
+  return lines.join("\n");
+}
+
+/** Данные WHOOP для чата или null, если не подключён / не ответил. */
+async function whoopFor(chatId: string): Promise<WhoopDay | null> {
+  if (!whoopConfigured()) return null;
+  try {
+    if (!(await isConnected(chatId))) return null;
+    return await getWhoopDay(chatId);
+  } catch (err) {
+    console.error("Whoop: fetch failed", err);
+    return null;
+  }
+}
+
+/** Тренировка на сегодня + шапка WHOOP. */
+export async function todayWithWhoop(chatId: string, d?: WhoopDay | null): Promise<string> {
+  const plan = getDayText(0);
+  const day = d === undefined ? await whoopFor(chatId) : d;
+  if (!day) return plan;
+  return `${whoopHeadline(day)}\n\n${highlightZone(plan, day)}`;
+}
+
+async function replyFor(text: string, chatId: string): Promise<string | null> {
   const t = text.trim().toLowerCase();
   const cmd = t.split(/[\s@]/)[0];
-  if (cmd === "/today" || t === "сегодня") return getDayText(0);
+  if (cmd === "/today" || t === "сегодня") return todayWithWhoop(chatId);
   if (cmd === "/tomorrow" || t === "завтра") return getDayText(1);
   if (cmd === "/start" || cmd === "/help") return HELP;
+
+  if (cmd === "/whoop_connect") {
+    if (!whoopConfigured() || !publicBaseUrl()) {
+      return "WHOOP на сервере ещё не настроен: нужны WHOOP_CLIENT_ID, WHOOP_CLIENT_SECRET и Upstash Redis.";
+    }
+    const link = await createConnectLink(chatId);
+    return `Открой ссылку, войди в WHOOP и разреши доступ (ссылка действует 15 минут):\n\n<a href="${link}">Подключить WHOOP</a>`;
+  }
+  if (cmd === "/whoop_disconnect") {
+    if (whoopConfigured()) await disconnect(chatId);
+    return "WHOOP отключён. Подключить снова — /whoop_connect.";
+  }
+  if (cmd === "/whoop" || t === "whoop") {
+    if (!whoopConfigured()) return "WHOOP на сервере ещё не настроен.";
+    if (!(await isConnected(chatId))) return "WHOOP не подключён. Отправь /whoop_connect.";
+    try {
+      return whoopReport(await getWhoopDay(chatId));
+    } catch (err) {
+      if (err instanceof WhoopAuthError) return "Доступ к WHOOP пропал. Подключи заново: /whoop_connect.";
+      console.error("Whoop: /whoop failed", err);
+      return "WHOOP сейчас не отвечает, попробуй через пару минут.";
+    }
+  }
   return null;
 }
 
@@ -124,21 +213,76 @@ export function registerHyroxWebhook(app: express.Express): void {
     if (!msg?.text) return;
     let reply: string | null;
     try {
-      reply = replyFor(msg.text);
+      reply = await replyFor(msg.text, String(msg.chat.id));
     } catch (err) {
       console.error("Hyrox: failed to build reply:", err);
-      reply = "Не удалось прочитать план тренировок. Проверь файл hyrox_plan.json на сервере.";
+      reply = "Что-то пошло не так при подготовке ответа. Попробуй ещё раз через минуту.";
     }
     if (!reply) return;
     try {
       await telegramRequest("sendMessage", {
         chat_id: msg.chat.id,
         text: reply,
-        parse_mode: "HTML"
+        parse_mode: "HTML",
+        link_preview_options: { is_disabled: true }
       });
     } catch (err) {
       console.error("Hyrox: failed to send reply:", err);
     }
+  });
+
+  registerWhoopRoutes(app);
+  registerMorningRoute(app);
+}
+
+/**
+ * Утреннее сообщение: GET /hyrox/morning?key=<MORNING_SECRET>[&final=1]
+ *
+ * Вызывается по расписанию (GitHub Actions, см. .github/workflows/hyrox-morning.yml)
+ * несколько раз за утро. Каждому чату с подключённым WHOOP отправляется одно сообщение в день:
+ * как только Recovery посчитан, а при final=1 — в любом случае.
+ */
+function registerMorningRoute(app: express.Express): void {
+  app.get("/hyrox/morning", async (req, res) => {
+    const secret = process.env.MORNING_SECRET;
+    if (!secret || req.query.key !== secret) {
+      res.sendStatus(404);
+      return;
+    }
+    if (!whoopConfigured()) {
+      res.json({ ok: false, reason: "whoop not configured" });
+      return;
+    }
+    const final = req.query.final === "1";
+    const today = moscowDate(0);
+    const result: Record<string, string> = {};
+    for (const chatId of await connectedChats()) {
+      const sentKey = `hyrox:morning:${chatId}:${today}`;
+      try {
+        if (await kvGet(sentKey)) {
+          result[chatId] = "already sent";
+          continue;
+        }
+        const day = await whoopFor(chatId);
+        if (!day?.fresh && !final) {
+          result[chatId] = "waiting for recovery";
+          continue;
+        }
+        const text = `☀️ Доброе утро!\n\n${await todayWithWhoop(chatId, day)}`;
+        await telegramRequest("sendMessage", {
+          chat_id: chatId,
+          text,
+          parse_mode: "HTML",
+          link_preview_options: { is_disabled: true }
+        });
+        await kvSet(sentKey, 1, 2 * 86_400);
+        result[chatId] = day?.fresh ? "sent" : "sent without recovery";
+      } catch (err) {
+        console.error("Hyrox morning failed for", chatId, err);
+        result[chatId] = "error";
+      }
+    }
+    res.json({ ok: true, date: today, final, result });
   });
 }
 
@@ -160,7 +304,10 @@ export async function setupHyroxWebhook(): Promise<void> {
     await telegramRequest("setMyCommands", {
       commands: [
         { command: "today", description: "Тренировка на сегодня" },
-        { command: "tomorrow", description: "Тренировка на завтра" }
+        { command: "tomorrow", description: "Тренировка на завтра" },
+        { command: "whoop", description: "Recovery, HRV, сон из WHOOP" },
+        { command: "whoop_connect", description: "Подключить WHOOP" },
+        { command: "whoop_disconnect", description: "Отключить WHOOP" }
       ]
     });
     console.error(`Hyrox: webhook set to ${url}`);

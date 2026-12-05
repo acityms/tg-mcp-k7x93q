@@ -114,3 +114,28 @@ npx @modelcontextprotocol/inspector
 - The bot token grants full control of the bot — treat it like a password.
 - This server only calls the official Telegram Bot API (`api.telegram.org`); it doesn't store any
   message content itself.
+
+---
+
+## Hyrox-бот + WHOOP
+
+Команды: `/today` (тренировка + Recovery, подходящий вариант из блока «По Recovery» выделен),
+`/tomorrow`, `/whoop` (Recovery, HRV, пульс покоя, сон, Strain), `/whoop_connect`, `/whoop_disconnect`.
+Утром бот сам присылает тренировку, как только WHOOP посчитал Recovery (07:05–09:05 МСК).
+
+Настройка (один раз):
+
+1. **WHOOP app** — https://developer-dashboard.whoop.com → Create App.
+   Scopes: `read:recovery`, `read:cycles`, `read:sleep`, `read:profile`, `offline`.
+   Redirect URL: `https://<твой-сервис>.onrender.com/whoop/callback`.
+   Скопируй Client ID и Client Secret.
+2. **Upstash Redis** — https://console.upstash.com → Create Database (Free).
+   Во вкладке REST API скопируй `UPSTASH_REDIS_REST_URL` и `UPSTASH_REDIS_REST_TOKEN`.
+   (Нужна, потому что WHOOP меняет refresh-токен при каждом обновлении, а диск Render стирается.)
+3. **Render → Environment**: добавь `WHOOP_CLIENT_ID`, `WHOOP_CLIENT_SECRET`,
+   `UPSTASH_REDIS_REST_URL`, `UPSTASH_REDIS_REST_TOKEN`, `MORNING_SECRET` (любая длинная строка).
+4. **GitHub → Settings → Secrets and variables → Actions**: `HYROX_URL` = адрес сервиса,
+   `MORNING_SECRET` = та же строка. Проверить можно вручную: Actions → Hyrox morning → Run workflow.
+5. В Telegram отправь боту `/whoop_connect` и разреши доступ.
+
+Без этих переменных бот работает как раньше, просто без WHOOP.

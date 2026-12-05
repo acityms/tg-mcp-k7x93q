@@ -1,0 +1,35 @@
+# Утреннее сообщение Hyrox-бота: тренировка дня + WHOOP Recovery.
+# Сервер на бесплатном Render засыпает, поэтому будильник — снаружи, здесь.
+# Нужны секреты репозитория: HYROX_URL (адрес сервиса на Render) и MORNING_SECRET.
+name: Hyrox morning
+
+on:
+  schedule:
+    - cron: "5 4 * * *"   # 07:05 МСК — пришлёт, если Recovery уже посчитан
+    - cron: "5 5 * * *"   # 08:05 МСК
+    - cron: "5 6 * * *"   # 09:05 МСК — последняя попытка, пришлёт в любом случае
+  workflow_dispatch:
+    inputs:
+      final:
+        description: "Отправить даже без Recovery"
+        type: boolean
+        default: true
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call /hyrox/morning
+        env:
+          HYROX_URL: ${{ secrets.HYROX_URL }}
+          MORNING_SECRET: ${{ secrets.MORNING_SECRET }}
+          FINAL: ${{ (github.event.schedule == '5 6 * * *' || inputs.final) && '1' || '0' }}
+        run: |
+          if [ -z "$HYROX_URL" ] || [ -z "$MORNING_SECRET" ]; then
+            echo "Секреты HYROX_URL / MORNING_SECRET не заданы — пропускаю."; exit 0
+          fi
+          # Render может просыпаться до минуты — ждём и повторяем
+          curl -fsS --retry 3 --retry-delay 20 --retry-all-errors --max-time 120 \
+            --get "${HYROX_URL%/}/hyrox/morning" \
+            --data-urlencode "key=${MORNING_SECRET}" \
+            --data-urlencode "final=${FINAL}"
