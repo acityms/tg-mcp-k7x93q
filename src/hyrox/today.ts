@@ -1,9 +1,19 @@
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import type express from "express";
 import { telegramRequest } from "../services/telegram-client.js";
 import { kvGet, kvSet } from "./store.js";
+import { loadPlan, moscowDate } from "./plan.js";
+import {
+  cmdLog,
+  cmdMark,
+  cmdPr,
+  handleCallback,
+  knownChats,
+  markButtons,
+  rememberChat,
+  weeklySummary,
+  type Reply
+} from "./diary.js";
 import {
   WhoopAuthError,
   ZONE_EMOJI,
@@ -37,18 +47,6 @@ import {
 
 // Темп теста 5 км (мин:сек на км). Можно переопределить переменной окружения PACE_5K.
 const DEFAULT_PACE_5K = "6:50";
-const TZ = "Europe/Moscow";
-
-type Plan = Record<string, string>;
-
-let plan: Plan | null = null;
-function loadPlan(): Plan {
-  if (!plan) {
-    const file = path.resolve(process.cwd(), "hyrox_plan.json");
-    plan = JSON.parse(readFileSync(file, "utf-8")) as Plan;
-  }
-  return plan;
-}
 
 function toSec(pace: string): number {
   const [m, s] = pace.trim().split(":").map(Number);
@@ -84,11 +82,6 @@ function paces(): Record<string, string> {
   };
 }
 
-/** Дата YYYY-MM-DD по Москве со смещением в днях. */
-function moscowDate(offsetDays = 0): string {
-  const d = new Date(Date.now() + offsetDays * 86_400_000);
-  return new Intl.DateTimeFormat("en-CA", { timeZone: TZ }).format(d);
-}
 
 export function getDayText(offsetDays = 0): string {
   const p = loadPlan();
@@ -108,13 +101,25 @@ export function getDayText(offsetDays = 0): string {
 const HELP =
   "Привет! Я присылаю программу подготовки к Hyrox Doubles 11.02.\n\n" +
   "/today — тренировка на сегодня (с учётом WHOOP Recovery)\n" +
-  "/tomorrow — тренировка на завтра\n" +
+  "/tomorrow — тренировка на завтра\n\n" +
+  "<b>Дневник</b>\n" +
+  "/done 7 заметка — отметить тренировку (RPE 1–10), /done вчера 8 — за вчера\n" +
+  "/skip причина — отметить пропуск\n" +
+  "/log — дневник за 2 недели\n" +
+  "/pr 5 км 26:40 — записать рекорд, /pr — все рекорды\n" +
+  "/week — сводка за неделю (приходит сама по воскресеньям)\n\n" +
+  "<b>WHOOP</b>\n" +
   "/whoop — Recovery, HRV, пульс покоя, сон\n" +
   "/whoop_connect — подключить WHOOP\n" +
   "/whoop_disconnect — отключить WHOOP";
 
 interface TgUpdate {
   message?: { chat: { id: number }; text?: string };
+  callback_query?: {
+    id: string;
+    data?: string;
+    message?: { chat: { id: number }; message_id: number };
+  };
 }
 
 /**
@@ -193,6 +198,47 @@ async function replyFor(text: string, chatId: string): Promise<string | null> {
   return null;
 }
 
+/** Ответ на сообщение: новые команды дневника + старые команды; /today — с кнопками отметки. */
+async function buildReply(text: string, chatId: string): Promise<Reply | null> {
+  const t = text.trim();
+  const [rawCmd, ...restParts] = t.split(/\s+/);
+  const cmd = rawCmd.toLowerCase().split("@")[0];
+  const args = restParts.join(" ");
+  if (cmd === "/done") return cmdMark(chatId, args, "done");
+  if (cmd === "/skip") return cmdMark(chatId, args, "skipped");
+  if (cmd === "/log") return cmdLog(chatId);
+  if (cmd === "/pr") return cmdPr(chatId, args);
+  if (cmd === "/week") return weeklySummary(chatId);
+
+  const reply = await replyFor(text, chatId);
+  if (reply === null) return null;
+  const isToday = cmd === "/today" || t.toLowerCase() === "сегодня";
+  return { text: reply, reply_markup: isToday ? await markButtons(chatId, moscowDate(0)) : undefined };
+}
+
+async function onCallback(cq: NonNullable<TgUpdate["callback_query"]>): Promise<void> {
+  const chat = cq.message?.chat.id;
+  let toast = "";
+  try {
+    if (chat === undefined || !cq.data) return;
+    const r = await handleCallback(String(chat), cq.data);
+    if (!r) return;
+    toast = r.toast;
+    if (cq.message) {
+      await telegramRequest("editMessageReplyMarkup", {
+        chat_id: chat,
+        message_id: cq.message.message_id,
+        reply_markup: r.markup ?? { inline_keyboard: [] }
+      }).catch((e) => console.error("Hyrox: edit markup failed", e));
+    }
+  } catch (err) {
+    console.error("Hyrox: callback failed", err);
+    toast = "Не получилось записать, попробуй ещё раз.";
+  } finally {
+    await telegramRequest("answerCallbackQuery", { callback_query_id: cq.id, text: toast }).catch(() => {});
+  }
+}
+
 /** Секрет webhook выводится из токена, чтобы не заводить отдельную переменную. */
 function webhookSecret(): string {
   const token = process.env.TELEGRAM_BOT_TOKEN || "";
@@ -209,22 +255,28 @@ export function registerHyroxWebhook(app: express.Express): void {
     res.sendStatus(200);
 
     const update = req.body as TgUpdate;
+    if (update.callback_query) {
+      await onCallback(update.callback_query);
+      return;
+    }
     const msg = update.message;
     if (!msg?.text) return;
-    let reply: string | null;
+    let reply: Reply | null;
     try {
-      reply = await replyFor(msg.text, String(msg.chat.id));
+      reply = await buildReply(msg.text, String(msg.chat.id));
     } catch (err) {
       console.error("Hyrox: failed to build reply:", err);
-      reply = "Что-то пошло не так при подготовке ответа. Попробуй ещё раз через минуту.";
+      reply = { text: "Что-то пошло не так при подготовке ответа. Попробуй ещё раз через минуту." };
     }
     if (!reply) return;
+    void rememberChat(String(msg.chat.id));
     try {
       await telegramRequest("sendMessage", {
         chat_id: msg.chat.id,
-        text: reply,
+        text: reply.text,
         parse_mode: "HTML",
-        link_preview_options: { is_disabled: true }
+        link_preview_options: { is_disabled: true },
+        reply_markup: reply.reply_markup
       });
     } catch (err) {
       console.error("Hyrox: failed to send reply:", err);
@@ -233,6 +285,48 @@ export function registerHyroxWebhook(app: express.Express): void {
 
   registerWhoopRoutes(app);
   registerMorningRoute(app);
+  registerWeeklyRoute(app);
+}
+
+/**
+ * Недельная сводка: GET /hyrox/weekly?key=<MORNING_SECRET>
+ * Вызывается по воскресеньям из GitHub Actions (.github/workflows/hyrox-weekly.yml).
+ * Отправляется один раз за неделю каждому чату, который пользовался ботом.
+ */
+function registerWeeklyRoute(app: express.Express): void {
+  app.get("/hyrox/weekly", async (req, res) => {
+    const secret = process.env.MORNING_SECRET;
+    if (!secret || req.query.key !== secret) {
+      res.sendStatus(404);
+      return;
+    }
+    const today = moscowDate(0);
+    const result: Record<string, string> = {};
+    let chats: string[] = [];
+    try {
+      chats = [...new Set([...(await knownChats()), ...(whoopConfigured() ? await connectedChats() : [])])];
+    } catch (err) {
+      res.json({ ok: false, reason: String(err) });
+      return;
+    }
+    for (const chatId of chats) {
+      const sentKey = `hyrox:weekly:${chatId}:${today}`;
+      try {
+        if (await kvGet(sentKey)) {
+          result[chatId] = "already sent";
+          continue;
+        }
+        const r = await weeklySummary(chatId, today);
+        await telegramRequest("sendMessage", { chat_id: chatId, text: r.text, parse_mode: "HTML" });
+        await kvSet(sentKey, 1, 3 * 86_400);
+        result[chatId] = "sent";
+      } catch (err) {
+        console.error("Hyrox weekly failed for", chatId, err);
+        result[chatId] = "error";
+      }
+    }
+    res.json({ ok: true, date: today, result });
+  });
 }
 
 /**
@@ -273,7 +367,8 @@ function registerMorningRoute(app: express.Express): void {
           chat_id: chatId,
           text,
           parse_mode: "HTML",
-          link_preview_options: { is_disabled: true }
+          link_preview_options: { is_disabled: true },
+          reply_markup: await markButtons(chatId, today)
         });
         await kvSet(sentKey, 1, 2 * 86_400);
         result[chatId] = day?.fresh ? "sent" : "sent without recovery";
@@ -299,12 +394,17 @@ export async function setupHyroxWebhook(): Promise<void> {
     await telegramRequest("setWebhook", {
       url,
       secret_token: webhookSecret(),
-      allowed_updates: ["message"]
+      allowed_updates: ["message", "callback_query"]
     });
     await telegramRequest("setMyCommands", {
       commands: [
         { command: "today", description: "Тренировка на сегодня" },
         { command: "tomorrow", description: "Тренировка на завтра" },
+        { command: "done", description: "Отметить тренировку: /done 7 заметка" },
+        { command: "skip", description: "Отметить пропуск" },
+        { command: "log", description: "Дневник за 2 недели" },
+        { command: "pr", description: "Личные рекорды" },
+        { command: "week", description: "Сводка за неделю" },
         { command: "whoop", description: "Recovery, HRV, сон из WHOOP" },
         { command: "whoop_connect", description: "Подключить WHOOP" },
         { command: "whoop_disconnect", description: "Отключить WHOOP" }

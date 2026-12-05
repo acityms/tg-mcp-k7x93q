@@ -1,0 +1,24 @@
+# Недельная сводка Hyrox-бота: каждое воскресенье в 20:05 МСК.
+# Использует те же секреты, что и утреннее сообщение: HYROX_URL и MORNING_SECRET.
+name: Hyrox weekly
+
+on:
+  schedule:
+    - cron: "5 17 * * 0"   # вс 20:05 МСК
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call /hyrox/weekly
+        env:
+          HYROX_URL: ${{ secrets.HYROX_URL }}
+          MORNING_SECRET: ${{ secrets.MORNING_SECRET }}
+        run: |
+          if [ -z "$HYROX_URL" ] || [ -z "$MORNING_SECRET" ]; then
+            echo "Секреты HYROX_URL / MORNING_SECRET не заданы — пропускаю."; exit 0
+          fi
+          curl -fsS --retry 3 --retry-delay 20 --retry-all-errors --max-time 120 \
+            --get "${HYROX_URL%/}/hyrox/weekly" \
+            --data-urlencode "key=${MORNING_SECRET}"

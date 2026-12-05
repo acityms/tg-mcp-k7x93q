@@ -329,3 +329,39 @@ export function whoopReport(d: WhoopDay): string {
   if (d.calibrating) lines.push("<i>WHOOP ещё калибруется.</i>");
   return lines.join("\n");
 }
+
+// ---------- Данные за период (для недельной сводки) ----------
+
+export interface WhoopRange {
+  recoveries: number[];
+  hrv: number[];
+  sleepHours: number[];
+  sleepPerf: number[];
+  strain: number[];
+}
+
+/** Recovery, сон и Strain за период [start, end). Даты — ISO. */
+export async function getWhoopRange(chatId: string, start: string, end: string): Promise<WhoopRange> {
+  const q = `start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&limit=25`;
+  const [rec, sleep, cyc] = await Promise.all([
+    api<{ records: Recovery[] }>(chatId, `/v2/recovery?${q}`),
+    api<{ records: (Sleep & { nap?: boolean })[] }>(chatId, `/v2/activity/sleep?${q}`),
+    api<{ records: Cycle[] }>(chatId, `/v2/cycle?${q}`)
+  ]);
+  const out: WhoopRange = { recoveries: [], hrv: [], sleepHours: [], sleepPerf: [], strain: [] };
+  for (const r of rec?.records ?? []) {
+    if (r.score_state !== "SCORED" || !r.score) continue;
+    if (r.score.recovery_score != null) out.recoveries.push(r.score.recovery_score);
+    if (r.score.hrv_rmssd_milli != null) out.hrv.push(r.score.hrv_rmssd_milli);
+  }
+  for (const s of sleep?.records ?? []) {
+    if (s.nap || s.score_state !== "SCORED" || !s.score) continue;
+    if (s.score.sleep_performance_percentage != null) out.sleepPerf.push(s.score.sleep_performance_percentage);
+    const bed = s.score.stage_summary?.total_in_bed_time_milli;
+    if (bed) out.sleepHours.push((bed - (s.score.stage_summary?.total_awake_time_milli ?? 0)) / 3_600_000);
+  }
+  for (const c of cyc?.records ?? []) {
+    if (typeof c.score?.strain === "number") out.strain.push(c.score.strain);
+  }
+  return out;
+}
