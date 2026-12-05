@@ -121,7 +121,7 @@ npx @modelcontextprotocol/inspector
 
 Команды: `/today` (тренировка + Recovery, подходящий вариант из блока «По Recovery» выделен),
 `/tomorrow`, `/whoop` (Recovery, HRV, пульс покоя, сон, Strain), `/whoop_connect`, `/whoop_disconnect`.
-Утром бот сам присылает тренировку, как только WHOOP посчитал Recovery (07:05–09:05 МСК).
+Утром бот сам присылает тренировку, как только WHOOP посчитал Recovery (09:05–11:05 МСК).
 
 Настройка (один раз):
 

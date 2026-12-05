@@ -5,9 +5,9 @@ name: Hyrox morning
 
 on:
   schedule:
-    - cron: "5 4 * * *"   # 07:05 МСК — пришлёт, если Recovery уже посчитан
-    - cron: "5 5 * * *"   # 08:05 МСК
-    - cron: "5 6 * * *"   # 09:05 МСК — последняя попытка, пришлёт в любом случае
+    - cron: "5 6 * * *"   # 09:05 МСК — пришлёт, если Recovery уже посчитан
+    - cron: "5 7 * * *"   # 10:05 МСК
+    - cron: "5 8 * * *"   # 11:05 МСК — последняя попытка, пришлёт в любом случае
   workflow_dispatch:
     inputs:
       final:
@@ -23,7 +23,7 @@ jobs:
         env:
           HYROX_URL: ${{ secrets.HYROX_URL }}
           MORNING_SECRET: ${{ secrets.MORNING_SECRET }}
-          FINAL: ${{ (github.event.schedule == '5 6 * * *' || inputs.final) && '1' || '0' }}
+          FINAL: ${{ (github.event.schedule == '5 8 * * *' || inputs.final) && '1' || '0' }}
         run: |
           if [ -z "$HYROX_URL" ] || [ -z "$MORNING_SECRET" ]; then
             echo "Секреты HYROX_URL / MORNING_SECRET не заданы — пропускаю."; exit 0
