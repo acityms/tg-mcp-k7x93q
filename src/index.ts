@@ -6,6 +6,7 @@ import { registerMessagingTools } from "./tools/messaging.js";
 import { registerMediaTools } from "./tools/media.js";
 import { registerChatTools } from "./tools/chat.js";
 import { TelegramApiError } from "./types.js";
+import { registerHyroxWebhook, setupHyroxWebhook } from "./hyrox/today.js";
 
 function createServer(): McpServer {
   const server = new McpServer({
@@ -99,9 +100,11 @@ const methodNotAllowed = (_req: express.Request, res: express.Response) => {
 };
 app.get("/mcp", methodNotAllowed);
 app.delete("/mcp", methodNotAllowed);
+  registerHyroxWebhook(app);
   const port = parseInt(process.env.PORT || "3000", 10);
   app.listen(port, () => {
     console.error(`Telegram MCP server listening on http://0.0.0.0:${port}/mcp`);
+    void setupHyroxWebhook();
   });
 }
 

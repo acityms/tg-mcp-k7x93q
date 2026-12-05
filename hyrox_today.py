@@ -48,7 +48,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 # Темп теста 5 км, мин:сек на км, например "4:45". None — показывать формулы.
-PACE_5K = None
+PACE_5K = "6:50"
 
 TZ = ZoneInfo("Europe/Moscow")
 _PLAN = json.loads((Path(__file__).with_name("hyrox_plan.json")).read_text(encoding="utf-8"))
