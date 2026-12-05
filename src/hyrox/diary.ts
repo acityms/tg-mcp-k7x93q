@@ -10,6 +10,7 @@ import {
   weekStart
 } from "./plan.js";
 import { getWhoopRange, isConnected, whoopConfigured, zoneOf, ZONE_EMOJI } from "./whoop.js";
+import { isStrengthDay, setAwaiting, weightsPrompt } from "./weights.js";
 
 /**
  * Дневник тренировок и недельная сводка.
@@ -103,6 +104,8 @@ export interface CallbackResult {
   toast: string;
   /** новая клавиатура для сообщения; null — убрать кнопки */
   markup: InlineKeyboard | null;
+  /** отдельное сообщение вдогонку (например, просьба вписать веса) */
+  followUp?: string;
 }
 
 /** Обработка нажатия inline-кнопки. */
@@ -121,7 +124,12 @@ export async function handleCallback(chat: string, data: string): Promise<Callba
   if (kind === "r") {
     const rpe = Number(val);
     await saveEntry(chat, date, rpe >= 1 && rpe <= 10 ? { status: "done", rpe } : { status: "done" });
-    return { toast: rpe ? `Записал RPE ${rpe} 💪` : "Записал 💪", markup: null };
+    const res: CallbackResult = { toast: rpe ? `Записал RPE ${rpe} 💪` : "Записал 💪", markup: null };
+    if (isStrengthDay(date)) {
+      await setAwaiting(chat, date);
+      res.followUp = weightsPrompt(date);
+    }
+    return res;
   }
   return null;
 }
@@ -157,6 +165,10 @@ export async function cmdMark(chat: string, args: string, status: LogEntry["stat
   const parts = [`✅ <b>${escapeHtml(title)}</b> — ${when}`];
   if (entry.rpe) parts.push(`RPE ${entry.rpe}`);
   if (entry.note) parts.push(`📝 ${escapeHtml(entry.note)}`);
+  if (isStrengthDay(date)) {
+    await setAwaiting(chat, date);
+    parts.push("", weightsPrompt(date));
+  }
   return {
     text: parts.join("\n"),
     reply_markup: entry.rpe ? undefined : rpeButtons(date)
