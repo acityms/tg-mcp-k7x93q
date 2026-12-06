@@ -15,7 +15,9 @@ import {
   type Reply
 } from "./diary.js";
 import { annotateWeights, cmdW, cmdWeights, getAwaiting, isStrengthDay, looksLikeWeights, saveWeights } from "./weights.js";
-import { diaryEnabled } from "./diary.js";
+import { diaryEnabled, getEntry } from "./diary.js";
+import { adjustPlan, reviewWorkout } from "./coach.js";
+import { loadPlan as rawPlan } from "./plan.js";
 import {
   WhoopAuthError,
   ZONE_EMOJI,
@@ -86,8 +88,11 @@ function paces(): Record<string, string> {
 
 
 export function getDayText(offsetDays = 0): string {
+  return getDayTextFor(moscowDate(offsetDays));
+}
+
+export function getDayTextFor(key: string): string {
   const p = loadPlan();
-  const key = moscowDate(offsetDays);
   let text = p[key];
   if (text === undefined) {
     const keys = Object.keys(p).sort();
@@ -110,7 +115,9 @@ const HELP =
   "/log — дневник за 2 недели\n" +
   "/w 1 80; 2 24 — веса на силовой (номер упражнения и вес), /weights — прогресс\n" +
   "/pr 5 км 26:40 — записать рекорд, /pr — все рекорды\n" +
-  "/week — сводка за неделю (приходит сама по воскресеньям)\n\n" +
+  "/week — сводка за неделю (приходит сама по воскресеньям)\n" +
+  "/review — разбор сегодняшней тренировки по WHOOP (приходит сам после «Сделал»)\n" +
+  "/plan — исходный план на сегодня без корректировки\n\n" +
   "<b>WHOOP</b>\n" +
   "/whoop — Recovery, HRV, пульс покоя, сон\n" +
   "/whoop_connect — подключить WHOOP\n" +
@@ -166,6 +173,8 @@ export async function todayWithWhoop(chatId: string, d?: WhoopDay | null): Promi
   const plan = getDayText(0);
   const day = d === undefined ? await whoopFor(chatId) : d;
   if (!day) return plan;
+  const adjusted = await adjustPlan(chatId, moscowDate(0), plan, day);
+  if (adjusted) return `${whoopHeadline(day)}\n\n${adjusted}\n\n<i>Исходный план без корректировки: /plan</i>`;
   return `${whoopHeadline(day)}\n\n${highlightZone(plan, day)}`;
 }
 
@@ -174,6 +183,7 @@ async function replyFor(text: string, chatId: string): Promise<string | null> {
   const cmd = t.split(/[\s@]/)[0];
   if (cmd === "/today" || t === "сегодня") return todayWithWhoop(chatId);
   if (cmd === "/tomorrow" || t === "завтра") return getDayText(1);
+  if (cmd === "/plan") return getDayText(0);
   if (cmd === "/start" || cmd === "/help") return HELP;
 
   if (cmd === "/whoop_connect") {
@@ -214,6 +224,10 @@ async function buildReply(text: string, chatId: string): Promise<Reply | null> {
   if (cmd === "/week") return weeklySummary(chatId);
   if (cmd === "/w" || cmd === "/weights_add") return { text: await cmdW(chatId, args) };
   if (cmd === "/weights") return { text: await cmdWeights(chatId) };
+  if (cmd === "/review") {
+    const date = /^(вчера|yesterday)/i.test(args) ? moscowDate(-1) : moscowDate(0);
+    return reviewReply(chatId, date, false).then((r) => r ?? { text: "Разбор сейчас недоступен." });
+  }
 
   // Ответ со списком весов после силовой: «1 80\n2 24»
   if (!t.startsWith("/") && diaryEnabled() && looksLikeWeights(t)) {
@@ -232,32 +246,84 @@ async function buildReply(text: string, chatId: string): Promise<Reply | null> {
   };
 }
 
+/**
+ * Разбор тренировки по WHOOP. auto=true — после нажатия «Сделал»: молчим, если WHOOP/Claude
+ * не настроены, чтобы не засорять чат.
+ */
+async function reviewReply(chatId: string, date: string, auto: boolean): Promise<Reply | null> {
+  let entry = null;
+  try {
+    entry = diaryEnabled() ? await getEntry(chatId, date) : null;
+  } catch {
+    /* не критично */
+  }
+  const plan = rawPlan()[date] ? getDayTextFor(date) : null;
+  const r = await reviewWorkout(chatId, date, entry, plan);
+  if (auto && r.kind === "unavailable") return null;
+  if (r.kind === "no_workout" || r.kind === "not_scored") {
+    return { text: r.text, reply_markup: { inline_keyboard: [[{ text: "🔄 Разбор", callback_data: `a:${date}` }]] } };
+  }
+  return { text: r.text };
+}
+
+async function sendReview(chat: number | string, date: string, auto: boolean): Promise<void> {
+  try {
+    const r = await reviewReply(String(chat), date, auto);
+    if (!r) return;
+    await telegramRequest("sendMessage", { chat_id: chat, text: r.text, parse_mode: "HTML", reply_markup: r.reply_markup });
+  } catch (err) {
+    console.error("Hyrox: review failed", err);
+  }
+}
+
 async function onCallback(cq: NonNullable<TgUpdate["callback_query"]>): Promise<void> {
   const chat = cq.message?.chat.id;
-  let toast = "";
-  try {
-    if (chat === undefined || !cq.data) return;
-    const r = await handleCallback(String(chat), cq.data);
-    if (!r) return;
-    toast = r.toast;
-    if (r.followUp) {
-      await telegramRequest("sendMessage", { chat_id: chat, text: r.followUp, parse_mode: "HTML" }).catch((e) =>
-        console.error("Hyrox: follow-up failed", e)
-      );
-    }
+  if (chat === undefined || !cq.data) {
+    await telegramRequest("answerCallbackQuery", { callback_query_id: cq.id }).catch(() => {});
+    return;
+  }
+  const [kind, date] = cq.data.split(":");
+
+  // «🔄 Разбор» — повторить разбор тренировки
+  if (kind === "a" && date) {
+    await telegramRequest("answerCallbackQuery", { callback_query_id: cq.id, text: "Смотрю данные WHOOP…" }).catch(() => {});
     if (cq.message) {
       await telegramRequest("editMessageReplyMarkup", {
         chat_id: chat,
         message_id: cq.message.message_id,
-        reply_markup: r.markup ?? { inline_keyboard: [] }
-      }).catch((e) => console.error("Hyrox: edit markup failed", e));
+        reply_markup: { inline_keyboard: [] }
+      }).catch(() => {});
     }
+    await sendReview(chat, date, false);
+    return;
+  }
+
+  let r: Awaited<ReturnType<typeof handleCallback>> = null;
+  let toast = "";
+  try {
+    r = await handleCallback(String(chat), cq.data);
+    toast = r?.toast ?? "";
   } catch (err) {
     console.error("Hyrox: callback failed", err);
     toast = "Не получилось записать, попробуй ещё раз.";
-  } finally {
-    await telegramRequest("answerCallbackQuery", { callback_query_id: cq.id, text: toast }).catch(() => {});
   }
+  // Отвечаем на нажатие сразу — Telegram ждёт ответ недолго
+  await telegramRequest("answerCallbackQuery", { callback_query_id: cq.id, text: toast }).catch(() => {});
+  if (!r) return;
+  if (cq.message) {
+    await telegramRequest("editMessageReplyMarkup", {
+      chat_id: chat,
+      message_id: cq.message.message_id,
+      reply_markup: r.markup ?? { inline_keyboard: [] }
+    }).catch((e) => console.error("Hyrox: edit markup failed", e));
+  }
+  if (r.followUp) {
+    await telegramRequest("sendMessage", { chat_id: chat, text: r.followUp, parse_mode: "HTML" }).catch((e) =>
+      console.error("Hyrox: follow-up failed", e)
+    );
+  }
+  // После оценки RPE — разбор тренировки по WHOOP
+  if (kind === "r" && date) await sendReview(chat, date, true);
 }
 
 /** Секрет webhook выводится из токена, чтобы не заводить отдельную переменную. */
@@ -302,6 +368,9 @@ export function registerHyroxWebhook(app: express.Express): void {
     } catch (err) {
       console.error("Hyrox: failed to send reply:", err);
     }
+    // «/done 7 …» с оценкой — сразу разбор тренировки по WHOOP
+    const m = msg.text.trim().match(/^\/done(?:@\S+)?\s+(вчера\s+)?(?:rpe\s*)?(10|[1-9])(?=\s|\/|$)/i);
+    if (m) await sendReview(msg.chat.id, m[1] ? moscowDate(-1) : moscowDate(0), true);
   });
 
   registerWhoopRoutes(app);
@@ -428,6 +497,8 @@ export async function setupHyroxWebhook(): Promise<void> {
         { command: "weights", description: "Прогресс по весам" },
         { command: "pr", description: "Личные рекорды" },
         { command: "week", description: "Сводка за неделю" },
+        { command: "review", description: "Разбор тренировки по WHOOP" },
+        { command: "plan", description: "Исходный план на сегодня" },
         { command: "whoop", description: "Recovery, HRV, сон из WHOOP" },
         { command: "whoop_connect", description: "Подключить WHOOP" },
         { command: "whoop_disconnect", description: "Отключить WHOOP" }

@@ -61,7 +61,7 @@ export async function knownChats(): Promise<string[]> {
 
 const escapeHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-async function getEntry(chat: string, date: string): Promise<LogEntry | null> {
+export async function getEntry(chat: string, date: string): Promise<LogEntry | null> {
   return kvGet<LogEntry>(logKey(chat, date));
 }
 

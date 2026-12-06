@@ -15,7 +15,7 @@ import { kvDel, kvGet, kvSet, kvTake, setAdd, setMembers, setRemove, storeConfig
 const AUTH_URL = "https://api.prod.whoop.com/oauth/oauth2/auth";
 const TOKEN_URL = "https://api.prod.whoop.com/oauth/oauth2/token";
 const API = "https://api.prod.whoop.com/developer";
-const SCOPES = "offline read:recovery read:cycles read:sleep read:profile";
+const SCOPES = "offline read:recovery read:cycles read:sleep read:profile read:workout";
 const TZ = "Europe/Moscow";
 
 const CHATS_KEY = "whoop:chats";
@@ -273,7 +273,7 @@ export async function getWhoopDay(chatId: string): Promise<WhoopDay> {
   out.rhr = rec.score.resting_heart_rate != null ? Math.round(rec.score.resting_heart_rate) : undefined;
   out.calibrating = rec.score.user_calibrating;
   out.recoveryDate = moscowDay(rec.created_at || cur.start);
-  out.fresh = out.recoveryDate === moscowDay(new Date());
+  out.fresh = out.recoveryDate === moscowDay(new Date(Date.now()));
 
   if (rec.sleep_id) {
     try {
@@ -364,4 +364,38 @@ export async function getWhoopRange(chatId: string, start: string, end: string):
     if (typeof c.score?.strain === "number") out.strain.push(c.score.strain);
   }
   return out;
+}
+
+// ---------- Тренировки ----------
+
+export interface WhoopWorkout {
+  id: string;
+  sport_name?: string;
+  start: string;
+  end: string;
+  score_state: string;
+  score?: {
+    strain?: number;
+    average_heart_rate?: number;
+    max_heart_rate?: number;
+    kilojoule?: number;
+    distance_meter?: number;
+    zone_durations?: Record<string, number>;
+  };
+}
+
+export class WhoopScopeError extends Error {}
+
+/** Тренировки за период [start, end). Бросает WhoopScopeError, если нет доступа read:workout. */
+export async function getWorkouts(chatId: string, start: string, end: string): Promise<WhoopWorkout[]> {
+  const q = `start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}&limit=25`;
+  try {
+    const r = await api<{ records: WhoopWorkout[] }>(chatId, `/v2/activity/workout?${q}`);
+    return (r?.records ?? []).sort((a, b) => a.start.localeCompare(b.start));
+  } catch (err) {
+    if (err instanceof WhoopAuthError || /HTTP 40[13]/.test(String(err))) {
+      throw new WhoopScopeError("no read:workout access");
+    }
+    throw err;
+  }
 }
