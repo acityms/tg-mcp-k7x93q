@@ -11,7 +11,7 @@ export function aiConfigured(): boolean {
 }
 
 export async function askClaude(system: string, user: string, maxTokens = 1200): Promise<string> {
-  const key = process.env.ANTHROPIC_API_KEY;
+  const key = (process.env.ANTHROPIC_API_KEY || "").trim().replace(/^["']|["']$/g, "");
   if (!key) throw new Error("ANTHROPIC_API_KEY не задан");
   const res = await fetch(API_URL, {
     method: "POST",
