@@ -58,3 +58,9 @@ export async function setRemove(key: string, member: string): Promise<void> {
 export async function setMembers(key: string): Promise<string[]> {
   return (await redis<string[]>(["SMEMBERS", key])) || [];
 }
+
+/** SET NX с TTL: true — ключ занят нами, false — уже кем-то занят (замок). */
+export async function kvSetNX(key: string, value: unknown, ttlSec: number): Promise<boolean> {
+  const r = await redis<string | null>(["SET", key, JSON.stringify(value), "NX", "EX", ttlSec]);
+  return r === "OK";
+}

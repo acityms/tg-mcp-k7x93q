@@ -1,0 +1,24 @@
+# Бот записи к тренеру: напоминания (за 24 ч и за 2 ч) и сверка с Google Calendar.
+# Каждые 15 минут. Секреты те же: HYROX_URL и MORNING_SECRET.
+name: Trainer reminders
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Call /trainer/cron
+        env:
+          HYROX_URL: ${{ secrets.HYROX_URL }}
+          MORNING_SECRET: ${{ secrets.MORNING_SECRET }}
+        run: |
+          if [ -z "$HYROX_URL" ] || [ -z "$MORNING_SECRET" ]; then exit 0; fi
+          code=$(curl -sS -o /tmp/out --retry 3 --retry-delay 20 --retry-all-errors --max-time 120 -w "%{http_code}" \
+            --get "${HYROX_URL%/}/trainer/cron" --data-urlencode "key=${MORNING_SECRET}")
+          cat /tmp/out; echo
+          # 404 — бот записи ещё не настроен, это не ошибка
+          [ "$code" = "200" ] || [ "$code" = "404" ]
