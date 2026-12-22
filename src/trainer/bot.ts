@@ -145,7 +145,7 @@ async function bookingsUpcoming(): Promise<Booking[]> {
 // ---------- Свободные окна ----------
 
 /** Свободные слоты на ближайшие N дней: Map<день, начала слотов (ms)>. */
-async function freeSlots(): Promise<Map<string, number[]>> {
+async function freeSlots(noticeH = cfg().minNoticeH): Promise<Map<string, number[]>> {
   const c = cfg();
   const now = Date.now();
   const firstDay = dayKey(now);
@@ -161,7 +161,7 @@ async function freeSlots(): Promise<Map<string, number[]>> {
       const mm = String(m % 60).padStart(2, "0");
       const s = localToMs(`${day}T${hh}:${mm}`);
       const e = s + c.slotMin * 60_000;
-      if (s < now + c.minNoticeH * H) continue;
+      if (s < now + noticeH * H) continue;
       if (busy.some((b) => b.start < e && b.end > s)) continue;
       list.push(s);
     }
@@ -172,25 +172,26 @@ async function freeSlots(): Promise<Map<string, number[]>> {
 
 // ---------- Экраны ----------
 
-async function daysScreen(): Promise<{ text: string; kb: Kb }> {
-  const slots = await freeSlots();
+/** prefix — для записи тренером от имени клиента: «T<chat>|» перед данными кнопок. */
+async function daysScreen(prefix = "", title = "📅 <b>Выбери день</b>"): Promise<{ text: string; kb: Kb }> {
+  const slots = await freeSlots(prefix ? 0 : undefined);
   if (slots.size === 0) {
     return { text: "На ближайшие 2 недели свободного времени нет 😔 Напиши тренеру напрямую.", kb: { inline_keyboard: [] } };
   }
   const buttons = [...slots.entries()].map(([day, list]) => ({
     text: `${dayLabel(localToMs(`${day}T12:00`))} · ${list.length}`,
-    callback_data: `d:${day}`
+    callback_data: `${prefix}d:${day}`
   }));
   const rows: Kb["inline_keyboard"] = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
-  return { text: "📅 <b>Выбери день</b> (рядом — сколько свободных окон):", kb: { inline_keyboard: rows } };
+  return { text: `${title} (рядом — сколько свободных окон):`, kb: { inline_keyboard: rows } };
 }
 
-async function slotsScreen(day: string): Promise<{ text: string; kb: Kb }> {
-  const list = (await freeSlots()).get(day) ?? [];
-  const back = [{ text: "⬅️ Другой день", callback_data: "days" }];
+async function slotsScreen(day: string, prefix = ""): Promise<{ text: string; kb: Kb }> {
+  const list = (await freeSlots(prefix ? 0 : undefined)).get(day) ?? [];
+  const back = [{ text: "⬅️ Другой день", callback_data: `${prefix}days` }];
   if (list.length === 0) return { text: "На этот день окна уже заняли. Выбери другой.", kb: { inline_keyboard: [back] } };
-  const buttons = list.map((s) => ({ text: hm(s), callback_data: `s:${localStamp(s)}` }));
+  const buttons = list.map((s) => ({ text: hm(s), callback_data: `${prefix}s:${localStamp(s)}` }));
   const rows: Kb["inline_keyboard"] = [];
   for (let i = 0; i < buttons.length; i += 4) rows.push(buttons.slice(i, i + 4));
   rows.push(back);
@@ -227,16 +228,19 @@ async function trainerSchedule(): Promise<string> {
 
 // ---------- Действия ----------
 
-async function book(chat: string, local: string): Promise<string> {
+/** byTrainer — тренер записывает клиента сам: без ограничений «за 3 ч» и «не больше 3 записей». */
+async function book(chat: string, local: string, byTrainer = false): Promise<string> {
   const c = cfg();
   const client = await kvGet<Client>(K.client(chat));
-  if (!client) return "Сначала представься: отправь /start.";
+  if (!client) return byTrainer ? "Этот клиент ещё не писал боту." : "Сначала представься: отправь /start.";
   const start = localToMs(local);
   if (!Number.isFinite(start)) return "Не понял время, попробуй ещё раз.";
   const end = start + c.slotMin * 60_000;
-  if (start < Date.now() + c.minNoticeH * H) return `Записаться можно не позже чем за ${c.minNoticeH} ч. Выбери другое время.`;
+  if (start < Date.now() + (byTrainer ? 0 : c.minNoticeH) * H) {
+    return byTrainer ? "Это время уже прошло." : `Записаться можно не позже чем за ${c.minNoticeH} ч. Выбери другое время.`;
+  }
   const mine = (await bookingsUpcoming()).filter((b) => b.chat === chat && b.end > Date.now());
-  if (mine.length >= c.maxBookings) {
+  if (!byTrainer && mine.length >= c.maxBookings) {
     return `У тебя уже ${mine.length} записи вперёд — это максимум. Новую можно будет сделать после ближайшей тренировки.`;
   }
   if (!(await kvSetNX(K.lock(start), chat, 60))) return "Это время прямо сейчас бронирует кто-то ещё. Выбери другое.";
@@ -246,7 +250,7 @@ async function book(chat: string, local: string): Promise<string> {
     const id = randomBytes(6).toString("hex");
     const ev = await createEvent({
       summary: `Тренировка — ${client.name}`,
-      description: `Записано через бота.\nКлиент: ${client.name}${client.username ? ` (@${client.username})` : ""}\nTelegram id: ${chat}`,
+      description: `${byTrainer ? "Записал тренер через бота" : "Записано через бота"}.\nКлиент: ${client.name}${client.username ? ` (@${client.username})` : ""}\nTelegram id: ${chat}`,
       startISO: new Date(start).toISOString(),
       endISO: new Date(end).toISOString(),
       bookingId: id
@@ -255,6 +259,14 @@ async function book(chat: string, local: string): Promise<string> {
     if (start - Date.now() <= 24 * H) b.r24 = true; // записался меньше чем за сутки — суточное напоминание не нужно
     await kvSet(K.booking(id), b);
     await setAdd(K.upcoming, id);
+    if (byTrainer) {
+      await send(
+        chat,
+        `📅 Тренер записал тебя на тренировку: <b>${when(start, end)}</b>.\nНапомню за сутки и за 2 часа. Все записи — «🗓 Мои тренировки».`,
+        MENU
+      ).catch((e) => console.error("Trainer: notify client failed", e));
+      return `✅ Записал <b>${esc(client.name)}</b> на ${when(start, end)}. Клиенту отправил уведомление, событие — в календаре.`;
+    }
     await notifyTrainer(`🆕 <b>${esc(client.name)}</b> записался: ${when(start, end)}`);
     return `✅ <b>Записал!</b>\n${when(start, end)}\n\nНапомню за сутки и за 2 часа. Все записи — «🗓 Мои тренировки».`;
   } finally {
@@ -294,10 +306,21 @@ async function onMessage(m: NonNullable<Update["message"]>): Promise<void> {
   if (isTrainer(chat) && (cmd === "/schedule" || cmd === "/start")) {
     return void send(
       chat,
-      (cmd === "/start" ? "Ты тренер в этом боте 👋 Сюда приходят записи и отмены. Ниже — ближайшие записи.\n\n" : "") +
+      (cmd === "/start" ? "Ты тренер в этом боте 👋 Сюда приходят записи и отмены. Записать клиента самому — /add. Ниже — ближайшие записи.\n\n" : "") +
         (await trainerSchedule()),
       MENU
     );
+  }
+  if (isTrainer(chat) && cmd === "/add") {
+    const ids = await setMembers(K.clients);
+    const cs = (await Promise.all(ids.map(async (id) => [id, await kvGet<Client>(K.client(id))] as const)))
+      .filter((x): x is readonly [string, Client] => !!x[1])
+      .sort((a, b) => a[1].name.localeCompare(b[1].name, "ru"));
+    if (cs.length === 0) {
+      return void send(chat, "Клиентов пока нет. Клиент должен сначала написать боту /start — тогда его можно будет записать.");
+    }
+    const rows = cs.map(([id, c]) => [{ text: c.name, callback_data: `T${id}|days` }]);
+    return void send(chat, "👤 <b>Кого записать?</b>", { inline_keyboard: rows });
   }
   if (isTrainer(chat) && cmd === "/clients") {
     const ids = await setMembers(K.clients);
@@ -341,28 +364,41 @@ async function onMessage(m: NonNullable<Update["message"]>): Promise<void> {
 async function onCallback(q: NonNullable<Update["callback_query"]>): Promise<void> {
   const chat = String(q.message?.chat.id ?? "");
   const mid = q.message?.message_id;
-  const data = q.data ?? "";
+  let data = q.data ?? "";
   let toast: string | undefined;
   try {
     if (!chat || !mid) return;
+    // Тренер записывает клиента: «T<chat клиента>|<обычные данные кнопки>»
+    let target = chat;
+    let prefix = "";
+    let targetName = "";
+    if (data.startsWith("T") && data.includes("|")) {
+      if (!isTrainer(chat)) return;
+      const i = data.indexOf("|");
+      target = data.slice(1, i);
+      prefix = data.slice(0, i + 1);
+      data = data.slice(i + 1);
+      targetName = (await kvGet<Client>(K.client(target)))?.name ?? "клиента";
+    }
     const [kind, arg] = [data.split(":")[0], data.slice(data.indexOf(":") + 1)];
     if (data === "days") {
-      const s = await daysScreen();
+      const s = await daysScreen(prefix, prefix ? `👤 <b>${esc(targetName)}</b> — выбери день` : undefined);
       await edit(chat, mid, s.text, s.kb);
     } else if (kind === "d") {
-      const s = await slotsScreen(arg);
-      await edit(chat, mid, s.text, s.kb);
+      const s = await slotsScreen(arg, prefix);
+      await edit(chat, mid, (prefix ? `👤 <b>${esc(targetName)}</b>\n` : "") + s.text, s.kb);
     } else if (kind === "s") {
       const ms = localToMs(arg);
-      await edit(chat, mid, `Записать тебя на <b>${when(ms, ms + cfg().slotMin * 60_000)}</b>?`, {
+      const who = prefix ? `<b>${esc(targetName)}</b>` : "тебя";
+      await edit(chat, mid, `Записать ${who} на <b>${when(ms, ms + cfg().slotMin * 60_000)}</b>?`, {
         inline_keyboard: [
-          [{ text: "✅ Да, записать", callback_data: `ok:${arg}` }],
-          [{ text: "⬅️ Назад", callback_data: `d:${arg.slice(0, 10)}` }]
+          [{ text: "✅ Да, записать", callback_data: `${prefix}ok:${arg}` }],
+          [{ text: "⬅️ Назад", callback_data: `${prefix}d:${arg.slice(0, 10)}` }]
         ]
       });
     } else if (kind === "ok") {
       await edit(chat, mid, "⏳ Записываю…");
-      await edit(chat, mid, await book(chat, arg));
+      await edit(chat, mid, await book(target, arg, prefix !== ""));
     } else if (kind === "c") {
       const b = await kvGet<Booking>(K.booking(arg));
       if (!b || b.status !== "booked") {
@@ -581,6 +617,7 @@ export async function setupTrainerWebhook(): Promise<void> {
       await tg("setMyCommands", {
         scope: { type: "chat", chat_id: Number(trainerChat()) },
         commands: [
+          { command: "add", description: "Записать клиента" },
           { command: "schedule", description: "Ближайшие записи" },
           { command: "clients", description: "Клиенты" },
           { command: "book", description: "Записаться (как клиент)" }
