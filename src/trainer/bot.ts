@@ -2,7 +2,18 @@ import { createHash, randomBytes } from "node:crypto";
 import type express from "express";
 import { TELEGRAM_API_BASE } from "../constants.js";
 import { kvDel, kvGet, kvSet, kvSetNX, setAdd, setMembers, setRemove, storeConfigured } from "../hyrox/store.js";
-import { busyIntervals, createEvent, deleteEvent, gcalConfigured, getEvent, serviceAccountEmail, type Interval } from "./gcal.js";
+import {
+  busyIntervals,
+  createEvent,
+  deleteEvent,
+  gcalConfigured,
+  getEvent,
+  serviceAccountEmail,
+  stopChannel,
+  watchEvents,
+  type Interval,
+  type WatchChannel
+} from "./gcal.js";
 
 /**
  * Бот записи на персональные тренировки.
@@ -444,6 +455,52 @@ async function cronTick(): Promise<Record<string, number>> {
   return stats;
 }
 
+/** Один проход за раз: push от Google может прийти пачкой, а напоминания не должны задвоиться. */
+let ticking: Promise<Record<string, number>> | null = null;
+let tickAgain = false;
+async function runTick(): Promise<Record<string, number>> {
+  if (ticking) {
+    tickAgain = true;
+    return ticking;
+  }
+  ticking = (async () => {
+    let stats: Record<string, number> = {};
+    do {
+      tickAgain = false;
+      stats = await cronTick();
+    } while (tickAgain);
+    return stats;
+  })().finally(() => {
+    ticking = null;
+  });
+  return ticking;
+}
+
+// ---------- Push-уведомления Google Calendar ----------
+
+const WATCH_KEY = "tr:watch";
+const WATCH_TTL = 7 * 24 * 3600;
+const pushToken = () =>
+  createHash("sha256").update(`trainer-gcal:${process.env.TRAINER_BOT_TOKEN || ""}`).digest("hex").slice(0, 40);
+
+/** Подписаться на изменения календаря или продлить подписку, если до конца меньше суток. */
+async function ensureWatch(): Promise<string> {
+  const base = process.env.PUBLIC_URL || process.env.RENDER_EXTERNAL_URL;
+  if (!base) return "no public url";
+  const cur = await kvGet<WatchChannel>(WATCH_KEY);
+  if (cur && cur.expiration - Date.now() > 24 * H) return "ok";
+  const ch = await watchEvents(
+    `trainer-${randomBytes(8).toString("hex")}`,
+    `${base.replace(/\/$/, "")}/trainer/gcal-push`,
+    pushToken(),
+    WATCH_TTL
+  );
+  await kvSet(WATCH_KEY, ch);
+  if (cur) await stopChannel(cur).catch(() => {});
+  console.error(`Trainer: calendar push channel until ${new Date(ch.expiration).toISOString()}`);
+  return "renewed";
+}
+
 // ---------- Регистрация ----------
 
 function webhookSecret(): string {
@@ -476,6 +533,17 @@ export function registerTrainerBot(app: express.Express): void {
     }
   });
 
+  // Google сообщает об изменении календаря — сразу сверяемся (переносы и отмены приходят клиенту за секунды)
+  app.post("/trainer/gcal-push", (req, res) => {
+    if (!trainerConfigured() || !gcalConfigured() || req.get("X-Goog-Channel-Token") !== pushToken()) {
+      res.sendStatus(404);
+      return;
+    }
+    res.sendStatus(200);
+    if (req.get("X-Goog-Resource-State") === "sync") return;
+    void runTick().catch((e) => console.error("Trainer: push tick failed", e));
+  });
+
   app.get("/trainer/cron", async (req, res) => {
     const secret = process.env.MORNING_SECRET;
     if (!secret || req.query.key !== secret || !trainerConfigured() || !gcalConfigured()) {
@@ -483,7 +551,11 @@ export function registerTrainerBot(app: express.Express): void {
       return;
     }
     try {
-      res.json({ ok: true, ...(await cronTick()) });
+      const watch = await ensureWatch().catch((e) => {
+        console.error("Trainer: watch failed", e);
+        return "error";
+      });
+      res.json({ ok: true, watch, ...(await runTick()) });
     } catch (err) {
       console.error("Trainer cron failed", err);
       res.status(500).json({ ok: false });
@@ -515,6 +587,7 @@ export async function setupTrainerWebhook(): Promise<void> {
         ]
       });
     }
+    if (gcalConfigured()) await ensureWatch().catch((e) => console.error("Trainer: watch failed", e));
     console.error(`Trainer: webhook set to ${url}; calendar ${gcalConfigured() ? "connected as " + serviceAccountEmail() : "NOT configured"}`);
   } catch (err) {
     console.error("Trainer: failed to set webhook:", err);

@@ -140,3 +140,26 @@ export async function getEvent(eventId: string): Promise<CalEvent | null> {
 export async function deleteEvent(eventId: string): Promise<void> {
   await gapi("DELETE", `/calendars/${calId()}/events/${encodeURIComponent(eventId)}`);
 }
+
+// ---------- Push-уведомления об изменениях календаря ----------
+
+export interface WatchChannel {
+  id: string;
+  resourceId: string;
+  expiration: number; // ms
+}
+
+/** Подписка: Google будет POST'ить на address при любом изменении событий календаря. */
+export async function watchEvents(id: string, address: string, token: string, ttlSec: number): Promise<WatchChannel> {
+  const { data } = await gapi<{ id: string; resourceId: string; expiration?: string }>(
+    "POST",
+    `/calendars/${calId()}/events/watch`,
+    { id, type: "web_hook", address, token, params: { ttl: String(ttlSec) } }
+  );
+  if (!data?.resourceId) throw new Error("Google Calendar watch: нет resourceId");
+  return { id: data.id, resourceId: data.resourceId, expiration: Number(data.expiration ?? Date.now() + ttlSec * 1000) };
+}
+
+export async function stopChannel(ch: WatchChannel): Promise<void> {
+  await gapi("POST", "/channels/stop", { id: ch.id, resourceId: ch.resourceId });
+}
