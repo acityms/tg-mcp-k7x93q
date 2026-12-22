@@ -123,7 +123,25 @@ interface Booking {
   r24?: boolean;
   r2?: boolean;
   confirmed?: boolean;
+  /** запись создана постоянным правилом */
+  recId?: string;
 }
+
+/** Постоянная запись: каждую неделю в этот день и время. */
+interface Rule {
+  id: string;
+  chat: string;
+  name: string;
+  weekday: number; // 0 = вс
+  time: string; // «18:00»
+  active: boolean;
+  /** даты (YYYY-MM-DD), которые правило уже обработало — записало или сообщило, что занято */
+  handled: string[];
+}
+
+const WEEKDAYS_DAT = ["воскресеньям", "понедельникам", "вторникам", "средам", "четвергам", "пятницам", "субботам"];
+const ruleLabel = (r: Rule) => `по ${WEEKDAYS_DAT[r.weekday]} в ${r.time}`;
+const weekdayOf = (day: string) => new Date(`${day}T12:00:00Z`).getUTCDay();
 
 const K = {
   client: (c: string) => `tr:client:${c}`,
@@ -131,8 +149,20 @@ const K = {
   state: (c: string) => `tr:state:${c}`,
   booking: (id: string) => `tr:b:${id}`,
   upcoming: "tr:upcoming",
-  lock: (start: number) => `tr:lock:${start}`
+  lock: (start: number) => `tr:lock:${start}`,
+  rule: (id: string) => `tr:rec:${id}`,
+  rules: "tr:recs",
+  wait: (day: string) => `tr:wait:${day}`,
+  waitSeen: (day: string) => `tr:waitseen:${day}`,
+  waitDays: "tr:waitdays",
+  broadcast: (chat: string) => `tr:bc:${chat}`
 };
+
+async function activeRules(): Promise<Rule[]> {
+  const ids = await setMembers(K.rules);
+  const all = await Promise.all(ids.map((id) => kvGet<Rule>(K.rule(id))));
+  return all.filter((r): r is Rule => !!r && r.active);
+}
 
 async function bookingsUpcoming(): Promise<Booking[]> {
   const ids = await setMembers(K.upcoming);
@@ -176,7 +206,10 @@ async function freeSlots(noticeH = cfg().minNoticeH): Promise<Map<string, number
 async function daysScreen(prefix = "", title = "📅 <b>Выбери день</b>"): Promise<{ text: string; kb: Kb }> {
   const slots = await freeSlots(prefix ? 0 : undefined);
   if (slots.size === 0) {
-    return { text: "На ближайшие 2 недели свободного времени нет 😔 Напиши тренеру напрямую.", kb: { inline_keyboard: [] } };
+    return {
+      text: "На ближайшие 2 недели свободного времени нет 😔 Можно встать в лист ожидания — напишу, как только что-то освободится.",
+      kb: { inline_keyboard: prefix ? [] : [[{ text: "🔔 Лист ожидания", callback_data: "wl" }]] }
+    };
   }
   const buttons = [...slots.entries()].map(([day, list]) => ({
     text: `${dayLabel(localToMs(`${day}T12:00`))} · ${list.length}`,
@@ -184,6 +217,7 @@ async function daysScreen(prefix = "", title = "📅 <b>Выбери день</b
   }));
   const rows: Kb["inline_keyboard"] = [];
   for (let i = 0; i < buttons.length; i += 2) rows.push(buttons.slice(i, i + 2));
+  if (!prefix) rows.push([{ text: "🔔 Нет удобного времени? Лист ожидания", callback_data: "wl" }]);
   return { text: `${title} (рядом — сколько свободных окон):`, kb: { inline_keyboard: rows } };
 }
 
@@ -200,78 +234,176 @@ async function slotsScreen(day: string, prefix = ""): Promise<{ text: string; kb
 
 async function myScreen(chat: string): Promise<{ text: string; kb: Kb }> {
   const mine = (await bookingsUpcoming()).filter((b) => b.chat === chat && b.end > Date.now());
+  const rules = (await activeRules()).filter((r) => r.chat === chat);
+  const waits = (await setMembers(K.waitDays)).sort();
+  const myWaits: string[] = [];
+  for (const d of waits) if ((await setMembers(K.wait(d))).includes(chat)) myWaits.push(d);
+  const extraRows: Kb["inline_keyboard"] = [
+    ...rules.map((r) => [{ text: `⏹ Остановить «${ruleLabel(r)}»`, callback_data: `rs:${r.id}` }]),
+    ...myWaits.map((d) => [{ text: `🔕 Убрать ожидание ${dayLabel(localToMs(`${d}T12:00`))}`, callback_data: `wx:${d}` }])
+  ];
+  const extra =
+    (rules.length ? `\n\n🔁 <b>Постоянно:</b> ${rules.map(ruleLabel).join(", ")}` : "") +
+    (myWaits.length ? `\n🔔 <b>Жду свободное время:</b> ${myWaits.map((d) => dayLabel(localToMs(`${d}T12:00`))).join(", ")}` : "");
   if (mine.length === 0) {
-    return { text: "У тебя нет запланированных тренировок. Нажми «📅 Записаться».", kb: { inline_keyboard: [] } };
+    return { text: `У тебя нет запланированных тренировок. Нажми «📅 Записаться».${extra}`, kb: { inline_keyboard: extraRows } };
   }
   const c = cfg();
-  const lines = mine.map((b) => `• ${when(b.start, b.end)}${b.confirmed ? " ✅" : ""}`);
+  const lines = mine.map((b) => `• ${when(b.start, b.end)}${b.recId ? " 🔁" : ""}${b.confirmed ? " ✅" : ""}`);
   const rows = mine
     .filter((b) => b.start - Date.now() > c.cancelH * H)
     .map((b) => [{ text: `❌ Отменить ${dayLabel(b.start)} ${hm(b.start)}`, callback_data: `c:${b.id}` }]);
   const note =
     mine.length > rows.length ? `\n\n<i>Отменить в боте можно не позже чем за ${c.cancelH} ч — иначе напиши тренеру.</i>` : "";
-  return { text: `🗓 <b>Твои тренировки</b>\n\n${lines.join("\n")}${note}`, kb: { inline_keyboard: rows } };
+  return { text: `🗓 <b>Твои тренировки</b>\n\n${lines.join("\n")}${extra}${note}`, kb: { inline_keyboard: [...rows, ...extraRows] } };
 }
 
-async function trainerSchedule(): Promise<string> {
+async function trainerSchedule(): Promise<{ text: string; kb: Kb }> {
   const list = (await bookingsUpcoming()).filter((b) => b.end > Date.now());
-  if (list.length === 0) return "Записей пока нет.";
+  const rules = await activeRules();
   const byDay = new Map<string, Booking[]>();
   for (const b of list) byDay.set(dayKey(b.start), [...(byDay.get(dayKey(b.start)) ?? []), b]);
   const parts = [...byDay.entries()].map(
     ([, bs]) =>
       `<b>${dayLabel(bs[0].start)}</b>\n` +
-      bs.map((b) => `${hm(b.start)} — ${esc(b.name)}${b.confirmed ? " ✅" : ""}`).join("\n")
+      bs.map((b) => `${hm(b.start)} — ${esc(b.name)}${b.recId ? " 🔁" : ""}${b.confirmed ? " ✅" : ""}`).join("\n")
   );
-  return `📋 <b>Записи</b> (✅ — подтвердил)\n\n${parts.join("\n\n")}`;
+  let text = list.length ? `📋 <b>Записи</b> (✅ — подтвердил, 🔁 — постоянная)\n\n${parts.join("\n\n")}` : "Записей пока нет.";
+  if (rules.length) {
+    text += `\n\n🔁 <b>Постоянные записи</b>\n${rules.map((r) => `${esc(r.name)} — ${ruleLabel(r)}`).join("\n")}`;
+  }
+  const rows: Kb["inline_keyboard"] = list
+    .slice(0, 40)
+    .map((b) => [{ text: `❌ ${dayLabel(b.start)} ${hm(b.start)} — ${b.name}`, callback_data: `tx:${b.id}` }]);
+  for (const r of rules) rows.push([{ text: `⏹ ${r.name}: ${ruleLabel(r)}`, callback_data: `rs:${r.id}` }]);
+  if (rows.length) text += "\n\n<i>Кнопки ниже — отменить тренировку или остановить постоянную запись.</i>";
+  return { text, kb: { inline_keyboard: rows } };
 }
 
 // ---------- Действия ----------
 
-/** byTrainer — тренер записывает клиента сам: без ограничений «за 3 ч» и «не больше 3 записей». */
-async function book(chat: string, local: string, byTrainer = false): Promise<string> {
-  const c = cfg();
-  const client = await kvGet<Client>(K.client(chat));
-  if (!client) return byTrainer ? "Этот клиент ещё не писал боту." : "Сначала представься: отправь /start.";
-  const start = localToMs(local);
-  if (!Number.isFinite(start)) return "Не понял время, попробуй ещё раз.";
-  const end = start + c.slotMin * 60_000;
-  if (start < Date.now() + (byTrainer ? 0 : c.minNoticeH) * H) {
-    return byTrainer ? "Это время уже прошло." : `Записаться можно не позже чем за ${c.minNoticeH} ч. Выбери другое время.`;
-  }
-  const mine = (await bookingsUpcoming()).filter((b) => b.chat === chat && b.end > Date.now());
-  if (!byTrainer && mine.length >= c.maxBookings) {
-    return `У тебя уже ${mine.length} записи вперёд — это максимум. Новую можно будет сделать после ближайшей тренировки.`;
-  }
-  if (!(await kvSetNX(K.lock(start), chat, 60))) return "Это время прямо сейчас бронирует кто-то ещё. Выбери другое.";
+type CreateResult = { ok: true; b: Booking } | { ok: false; msg: string };
+
+/** Создать запись: замок от двойной брони, проверка календаря, событие, сохранение. Без проверок правил. */
+async function createBooking(chat: string, client: Client, start: number, opts: { byTrainer?: boolean; recId?: string }): Promise<CreateResult> {
+  const end = start + cfg().slotMin * 60_000;
+  if (!(await kvSetNX(K.lock(start), chat, 60))) return { ok: false, msg: "Это время прямо сейчас бронирует кто-то ещё. Выбери другое." };
   try {
     const busy = await busyIntervals(new Date(start).toISOString(), new Date(end).toISOString());
-    if (busy.some((b) => b.start < end && b.end > start)) return "Упс, это время только что заняли. Выбери другое.";
+    if (busy.some((b) => b.start < end && b.end > start)) return { ok: false, msg: "Упс, это время уже занято. Выбери другое." };
     const id = randomBytes(6).toString("hex");
+    const how = opts.recId ? "Постоянная запись (бот)" : opts.byTrainer ? "Записал тренер через бота" : "Записано через бота";
     const ev = await createEvent({
-      summary: `Тренировка — ${client.name}`,
-      description: `${byTrainer ? "Записал тренер через бота" : "Записано через бота"}.\nКлиент: ${client.name}${client.username ? ` (@${client.username})` : ""}\nTelegram id: ${chat}`,
+      summary: `Тренировка — ${client.name}${opts.recId ? " 🔁" : ""}`,
+      description: `${how}.\nКлиент: ${client.name}${client.username ? ` (@${client.username})` : ""}\nTelegram id: ${chat}`,
       startISO: new Date(start).toISOString(),
       endISO: new Date(end).toISOString(),
       bookingId: id
     });
-    const b: Booking = { id, chat, name: client.name, start, end, eventId: ev.id, status: "booked" };
-    if (start - Date.now() <= 24 * H) b.r24 = true; // записался меньше чем за сутки — суточное напоминание не нужно
+    const b: Booking = { id, chat, name: client.name, start, end, eventId: ev.id, status: "booked", recId: opts.recId };
+    if (start - Date.now() <= 24 * H) b.r24 = true; // меньше чем за сутки — суточное напоминание не нужно
     await kvSet(K.booking(id), b);
     await setAdd(K.upcoming, id);
-    if (byTrainer) {
-      await send(
-        chat,
-        `📅 Тренер записал тебя на тренировку: <b>${when(start, end)}</b>.\nНапомню за сутки и за 2 часа. Все записи — «🗓 Мои тренировки».`,
-        MENU
-      ).catch((e) => console.error("Trainer: notify client failed", e));
-      return `✅ Записал <b>${esc(client.name)}</b> на ${when(start, end)}. Клиенту отправил уведомление, событие — в календаре.`;
-    }
-    await notifyTrainer(`🆕 <b>${esc(client.name)}</b> записался: ${when(start, end)}`);
-    return `✅ <b>Записал!</b>\n${when(start, end)}\n\nНапомню за сутки и за 2 часа. Все записи — «🗓 Мои тренировки».`;
+    await setRemove(K.wait(dayKey(start)), chat).catch(() => {});
+    return { ok: true, b };
   } finally {
     await kvDel(K.lock(start)).catch(() => {});
   }
+}
+
+const repeatButton = (prefix: string, b: Booking): Kb => ({
+  inline_keyboard: [[{ text: `🔁 Повторять по ${WEEKDAYS_DAT[weekdayOf(dayKey(b.start))]} в ${hm(b.start)}`, callback_data: `${prefix}rp:${b.id}` }]]
+});
+
+/** byTrainer — тренер записывает клиента сам: без ограничений «за 3 ч» и «не больше 3 записей». */
+async function book(chat: string, local: string, byTrainer = false, prefix = ""): Promise<{ text: string; kb?: Kb }> {
+  const c = cfg();
+  const client = await kvGet<Client>(K.client(chat));
+  if (!client) return { text: byTrainer ? "Этот клиент ещё не писал боту." : "Сначала представься: отправь /start." };
+  const start = localToMs(local);
+  if (!Number.isFinite(start)) return { text: "Не понял время, попробуй ещё раз." };
+  if (start < Date.now() + (byTrainer ? 0 : c.minNoticeH) * H) {
+    return { text: byTrainer ? "Это время уже прошло." : `Записаться можно не позже чем за ${c.minNoticeH} ч. Выбери другое время.` };
+  }
+  const mine = (await bookingsUpcoming()).filter((b) => b.chat === chat && b.end > Date.now() && !b.recId);
+  if (!byTrainer && mine.length >= c.maxBookings) {
+    return { text: `У тебя уже ${mine.length} записи вперёд — это максимум. Новую можно будет сделать после ближайшей тренировки.` };
+  }
+  const r = await createBooking(chat, client, start, { byTrainer });
+  if (!r.ok) return { text: r.msg };
+  const { b } = r;
+  if (byTrainer) {
+    await send(
+      chat,
+      `📅 Тренер записал тебя на тренировку: <b>${when(b.start, b.end)}</b>.\nНапомню за сутки и за 2 часа. Все записи — «🗓 Мои тренировки».`,
+      MENU
+    ).catch((e) => console.error("Trainer: notify client failed", e));
+    return {
+      text: `✅ Записал <b>${esc(client.name)}</b> на ${when(b.start, b.end)}. Клиенту отправил уведомление, событие — в календаре.`,
+      kb: repeatButton(prefix, b)
+    };
+  }
+  await notifyTrainer(`🆕 Новая запись: <b>${esc(client.name)}</b> — ${when(b.start, b.end)}`);
+  return {
+    text: `✅ <b>Записал!</b>\n${when(b.start, b.end)}\n\nНапомню за сутки и за 2 часа. Все записи — «🗓 Мои тренировки».\nХодишь в это время регулярно? Сделай запись постоянной 👇`,
+    kb: repeatButton(prefix, b)
+  };
+}
+
+/** Сделать запись постоянной: каждую неделю в тот же день и время. */
+async function makeRecurring(target: string, bookingId: string, byTrainer: boolean): Promise<string> {
+  const b = await kvGet<Booking>(K.booking(bookingId));
+  if (!b || b.chat !== target) return "Запись не найдена.";
+  const day = dayKey(b.start);
+  const weekday = weekdayOf(day);
+  const time = hm(b.start);
+  let rule = (await activeRules()).find((r) => r.chat === target && r.weekday === weekday && r.time === time);
+  if (!rule) {
+    rule = { id: randomBytes(6).toString("hex"), chat: target, name: b.name, weekday, time, active: true, handled: [day] };
+    await setAdd(K.rules, rule.id);
+  } else if (!rule.handled.includes(day)) rule.handled.push(day);
+  await kvSet(K.rule(rule.id), rule);
+  b.recId = rule.id;
+  await kvSet(K.booking(b.id), b);
+  void runTick().catch((e) => console.error("Trainer: tick after rule failed", e));
+  const label = ruleLabel(rule);
+  if (byTrainer) {
+    await send(target, `🔁 Тренер сделал твою запись постоянной: <b>${label}</b>. Буду записывать на 2 недели вперёд и напоминать как обычно.`).catch(() => {});
+  } else {
+    await notifyTrainer(`🔁 Постоянная запись: <b>${esc(b.name)}</b> — ${label}`);
+  }
+  return `🔁 Готово: <b>${label}</b>.\nБот сам записывает на 2 недели вперёд. Если время занято — предупредит. Остановить — в «🗓 Мои тренировки»${byTrainer ? " у клиента или в /schedule" : ""}.`;
+}
+
+async function stopRule(chat: string, ruleId: string): Promise<string> {
+  const r = await kvGet<Rule>(K.rule(ruleId));
+  if (!r || !r.active) return "Эта постоянная запись уже остановлена.";
+  const trainer = isTrainer(chat);
+  if (r.chat !== chat && !trainer) return "Эта постоянная запись не твоя.";
+  r.active = false;
+  await kvSet(K.rule(ruleId), r, 30 * 86_400);
+  await setRemove(K.rules, ruleId);
+  if (trainer && r.chat !== chat) {
+    await send(r.chat, `⏹ Тренер остановил постоянную запись «${ruleLabel(r)}». Уже созданные тренировки остались.`).catch(() => {});
+  } else if (!trainer) {
+    await notifyTrainer(`⏹ Постоянная запись остановлена: <b>${esc(r.name)}</b> — ${ruleLabel(r)}`);
+  }
+  return `⏹ Постоянная запись «${ruleLabel(r)}» остановлена. Уже созданные тренировки остались — их можно отменить по отдельности.`;
+}
+
+/** Тренер отменяет запись клиента из бота. */
+async function cancelByTrainer(id: string): Promise<string> {
+  const b = await kvGet<Booking>(K.booking(id));
+  if (!b || b.status !== "booked") return "Эта запись уже отменена.";
+  await deleteEvent(b.eventId).catch((e) => console.error("Trainer: delete event failed", e));
+  b.status = "cancelled";
+  await kvSet(K.booking(id), b, 30 * 86_400);
+  await setRemove(K.upcoming, id);
+  await send(b.chat, `⚠️ Тренер отменил тренировку <b>${when(b.start, b.end)}</b>. Выбери другое время 👇`, {
+    inline_keyboard: [[{ text: "📅 Записаться", callback_data: "days" }]]
+  }).catch(() => {});
+  void runTick().catch(() => {});
+  return `Отменил тренировку ${esc(b.name)} — ${when(b.start, b.end)}. Клиенту отправил уведомление.`;
 }
 
 async function cancel(chat: string, id: string, byTrainerCalendar = false): Promise<string> {
@@ -284,7 +416,10 @@ async function cancel(chat: string, id: string, byTrainerCalendar = false): Prom
   b.status = "cancelled";
   await kvSet(K.booking(id), b, 30 * 86_400);
   await setRemove(K.upcoming, id);
-  if (!byTrainerCalendar) await notifyTrainer(`❌ <b>${esc(b.name)}</b> отменил: ${when(b.start, b.end)}`);
+  if (!byTrainerCalendar) {
+    await notifyTrainer(`❌ Отмена: <b>${esc(b.name)}</b> — ${when(b.start, b.end)}`);
+    void runTick().catch(() => {});
+  }
   return `Отменил тренировку ${when(b.start, b.end)}.`;
 }
 
@@ -304,12 +439,26 @@ async function onMessage(m: NonNullable<Update["message"]>): Promise<void> {
   if (cmd === "/myid") return void send(chat, `Твой chat id: <code>${chat}</code>`);
 
   if (isTrainer(chat) && (cmd === "/schedule" || cmd === "/start")) {
-    return void send(
-      chat,
-      (cmd === "/start" ? "Ты тренер в этом боте 👋 Сюда приходят записи и отмены. Записать клиента самому — /add. Ниже — ближайшие записи.\n\n" : "") +
-        (await trainerSchedule()),
-      MENU
-    );
+    const sc = await trainerSchedule();
+    if (cmd === "/start") {
+      await send(
+        chat,
+        "Ты тренер в этом боте 👋 Сюда приходят записи и отмены.\n/add — записать клиента\n/schedule — записи (с кнопками отмены)\n/broadcast текст — сообщение всем клиентам",
+        MENU
+      );
+    }
+    return void send(chat, sc.text, sc.kb);
+  }
+  if (isTrainer(chat) && cmd === "/broadcast") {
+    const body = text.replace(/^\/broadcast(@\S+)?/i, "").trim();
+    if (!body) {
+      return void send(chat, "Напиши текст сразу после команды, например:\n<code>/broadcast Друзья, 1–3 января я в отпуске, тренировок не будет.</code>");
+    }
+    const n = (await setMembers(K.clients)).filter((c) => c !== chat).length;
+    await kvSet(K.broadcast(chat), body, 3600);
+    return void send(chat, `📢 Отправить это сообщение <b>${n}</b> клиентам?\n\n${esc(body)}`, {
+      inline_keyboard: [[{ text: "✅ Отправить", callback_data: "bc:go" }, { text: "Отмена", callback_data: "bc:no" }]]
+    });
   }
   if (isTrainer(chat) && cmd === "/add") {
     const ids = await setMembers(K.clients);
@@ -398,7 +547,76 @@ async function onCallback(q: NonNullable<Update["callback_query"]>): Promise<voi
       });
     } else if (kind === "ok") {
       await edit(chat, mid, "⏳ Записываю…");
-      await edit(chat, mid, await book(target, arg, prefix !== ""));
+      const r = await book(target, arg, prefix !== "", prefix);
+      await edit(chat, mid, r.text, r.kb);
+    } else if (kind === "rp") {
+      await edit(chat, mid, await makeRecurring(target, arg, prefix !== ""));
+    } else if (kind === "rs") {
+      await edit(chat, mid, await stopRule(chat, arg));
+    } else if (kind === "tx" && isTrainer(chat)) {
+      const b = await kvGet<Booking>(K.booking(arg));
+      if (!b || b.status !== "booked") {
+        await edit(chat, mid, "Эта запись уже отменена.");
+      } else {
+        await edit(chat, mid, `Отменить тренировку <b>${esc(b.name)}</b> — ${when(b.start, b.end)}? Клиенту придёт уведомление.`, {
+          inline_keyboard: [[{ text: "Да, отменить", callback_data: `txx:${arg}` }, { text: "Нет", callback_data: "sched" }]]
+        });
+      }
+    } else if (kind === "txx" && isTrainer(chat)) {
+      await edit(chat, mid, await cancelByTrainer(arg));
+    } else if (data === "sched" && isTrainer(chat)) {
+      const sc = await trainerSchedule();
+      await edit(chat, mid, sc.text, sc.kb);
+    } else if (data === "wl") {
+      const days = Array.from({ length: cfg().days }, (_, i) => dayKey(Date.now() + i * 24 * H));
+      const waiting = new Set<string>();
+      for (const d of days) if ((await setMembers(K.wait(d))).includes(chat)) waiting.add(d);
+      const btns = days.map((d) => ({
+        text: `${waiting.has(d) ? "🔔 " : ""}${dayLabel(localToMs(`${d}T12:00`))}`,
+        callback_data: `w:${d}`
+      }));
+      const rows: Kb["inline_keyboard"] = [];
+      for (let i = 0; i < btns.length; i += 3) rows.push(btns.slice(i, i + 3));
+      rows.push([{ text: "⬅️ Назад", callback_data: "days" }]);
+      await edit(chat, mid, "🔔 <b>Лист ожидания</b>\nВыбери день — как только на него освободится время, я сразу напишу.", { inline_keyboard: rows });
+    } else if (kind === "w") {
+      await setAdd(K.wait(arg), chat);
+      await setAdd(K.waitDays, arg);
+      if ((await kvGet(K.waitSeen(arg))) === null) {
+        const cur = ((await freeSlots()).get(arg) ?? []).map(localStamp);
+        await kvSet(K.waitSeen(arg), cur, 16 * 86_400);
+      }
+      await edit(chat, mid, `🔔 Готово! Как только на <b>${dayLabel(localToMs(`${arg}T12:00`))}</b> освободится время — напишу.`, {
+        inline_keyboard: [[{ text: "Ещё день", callback_data: "wl" }, { text: "📅 К записи", callback_data: "days" }]]
+      });
+    } else if (kind === "wx") {
+      await setRemove(K.wait(arg), chat);
+      const s2 = await myScreen(chat);
+      await edit(chat, mid, s2.text, s2.kb);
+    } else if (data === "bc:no") {
+      await kvDel(K.broadcast(chat));
+      await edit(chat, mid, "Рассылка отменена.");
+    } else if (data === "bc:go" && isTrainer(chat)) {
+      const body = await kvGet<string>(K.broadcast(chat));
+      if (!body) {
+        await edit(chat, mid, "Текст рассылки устарел — отправь /broadcast ещё раз.");
+      } else {
+        await kvDel(K.broadcast(chat));
+        await edit(chat, mid, "📢 Отправляю…");
+        let ok = 0;
+        let fail = 0;
+        for (const c of await setMembers(K.clients)) {
+          if (c === chat) continue;
+          try {
+            await send(c, `📢 <b>Сообщение от тренера</b>\n\n${esc(body)}`);
+            ok++;
+          } catch {
+            fail++;
+          }
+          await new Promise((r) => setTimeout(r, 60));
+        }
+        await edit(chat, mid, `📢 Отправлено: ${ok}${fail ? `, не доставлено: ${fail} (клиент заблокировал бота)` : ""}.\n\n${esc(body)}`);
+      }
     } else if (kind === "c") {
       const b = await kvGet<Booking>(K.booking(arg));
       if (!b || b.status !== "booked") {
@@ -420,7 +638,7 @@ async function onCallback(q: NonNullable<Update["callback_query"]>): Promise<voi
         await kvSet(K.booking(arg), b);
         toast = "Отлично, ждём! 💪";
         await tg("editMessageReplyMarkup", { chat_id: chat, message_id: mid, reply_markup: { inline_keyboard: [] } }).catch(() => {});
-        await notifyTrainer(`✅ <b>${esc(b.name)}</b> подтвердил: ${when(b.start, b.end)}`);
+        await notifyTrainer(`✅ Подтверждение: <b>${esc(b.name)}</b> придёт — ${when(b.start, b.end)}`);
       }
     }
   } catch (err) {
@@ -433,8 +651,84 @@ async function onCallback(q: NonNullable<Update["callback_query"]>): Promise<voi
 
 // ---------- Напоминания и синхронизация с календарём ----------
 
+/** Постоянные записи: создать брони на горизонт записи (14 дней). */
+async function materializeRules(stats: Record<string, number>): Promise<void> {
+  const rules = await activeRules();
+  if (rules.length === 0) return;
+  const now = Date.now();
+  const upcoming = await bookingsUpcoming();
+  for (const r of rules) {
+    let changed = false;
+    for (let d = 0; d < cfg().days; d++) {
+      const day = dayKey(now + d * 24 * H);
+      if (weekdayOf(day) !== r.weekday || r.handled.includes(day)) continue;
+      const start = localToMs(`${day}T${r.time}`);
+      if (start < now + H) continue;
+      r.handled.push(day);
+      changed = true;
+      if (upcoming.some((b) => b.chat === r.chat && b.start === start)) continue;
+      const client = await kvGet<Client>(K.client(r.chat));
+      if (!client) continue;
+      const res = await createBooking(r.chat, client, start, { recId: r.id });
+      if (res.ok) {
+        stats.recurringBooked = (stats.recurringBooked ?? 0) + 1;
+        await send(r.chat, `🔁 Записал тебя по постоянной записи: <b>${when(res.b.start, res.b.end)}</b>.`).catch(() => {});
+      } else {
+        stats.recurringBusy = (stats.recurringBusy ?? 0) + 1;
+        await send(
+          r.chat,
+          `🔁 По постоянной записи на <b>${when(start)}</b> время занято — выбери другое 👇`,
+          { inline_keyboard: [[{ text: "📅 Записаться", callback_data: "days" }]] }
+        ).catch(() => {});
+        await notifyTrainer(`🔁 Не получилось записать <b>${esc(r.name)}</b> по постоянной записи на ${when(start)} — время занято.`);
+      }
+    }
+    if (changed) {
+      r.handled = r.handled.filter((x) => x >= dayKey(now - 7 * 24 * H)).slice(-40);
+      await kvSet(K.rule(r.id), r);
+    }
+  }
+}
+
+/** Лист ожидания: если на день появилось новое свободное окно — написать ждущим. */
+async function checkWaitlist(stats: Record<string, number>): Promise<void> {
+  const days = await setMembers(K.waitDays);
+  if (days.length === 0) return;
+  const today = dayKey(Date.now());
+  const slots = await freeSlots();
+  for (const day of days) {
+    if (day < today) {
+      await setRemove(K.waitDays, day);
+      await kvDel(K.wait(day));
+      await kvDel(K.waitSeen(day));
+      continue;
+    }
+    const waiters = await setMembers(K.wait(day));
+    if (waiters.length === 0) {
+      await setRemove(K.waitDays, day);
+      await kvDel(K.waitSeen(day));
+      continue;
+    }
+    const cur = (slots.get(day) ?? []).map(localStamp);
+    const seen = new Set((await kvGet<string[]>(K.waitSeen(day))) ?? []);
+    const fresh = cur.filter((x) => !seen.has(x));
+    await kvSet(K.waitSeen(day), cur, 16 * 86_400);
+    if (fresh.length === 0) continue;
+    const kb: Kb = { inline_keyboard: [fresh.slice(0, 8).map((st) => ({ text: st.slice(11), callback_data: `s:${st}` }))] };
+    for (const c of waiters) {
+      await send(c, `🔔 Освободилось время на <b>${dayLabel(localToMs(`${day}T12:00`))}</b> — успей записаться:`, kb).catch(() => {});
+      stats.waitlistNotified = (stats.waitlistNotified ?? 0) + 1;
+    }
+  }
+}
+
 async function cronTick(): Promise<Record<string, number>> {
-  const stats = { reminders24: 0, reminders2: 0, cancelledInCalendar: 0, moved: 0, finished: 0 };
+  const stats: Record<string, number> = { reminders24: 0, reminders2: 0, cancelledInCalendar: 0, moved: 0, finished: 0 };
+  try {
+    await materializeRules(stats);
+  } catch (err) {
+    console.error("Trainer: recurring failed", err);
+  }
   const now = Date.now();
   for (const b of await bookingsUpcoming()) {
     try {
@@ -487,6 +781,11 @@ async function cronTick(): Promise<Record<string, number>> {
     } catch (err) {
       console.error("Trainer cron: booking", b.id, err);
     }
+  }
+  try {
+    await checkWaitlist(stats);
+  } catch (err) {
+    console.error("Trainer: waitlist failed", err);
   }
   return stats;
 }
@@ -618,6 +917,7 @@ export async function setupTrainerWebhook(): Promise<void> {
         scope: { type: "chat", chat_id: Number(trainerChat()) },
         commands: [
           { command: "add", description: "Записать клиента" },
+          { command: "broadcast", description: "Сообщение всем клиентам" },
           { command: "schedule", description: "Ближайшие записи" },
           { command: "clients", description: "Клиенты" },
           { command: "book", description: "Записаться (как клиент)" }
