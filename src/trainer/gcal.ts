@@ -38,6 +38,18 @@ export function serviceAccountEmail(): string | null {
   }
 }
 
+/** fetch с одним повтором при сетевой ошибке (таймаут соединения и т.п.), не при HTTP-ошибках. */
+export async function fetchRetry(url: string, init: RequestInit, timeoutMs = 10_000): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    } catch (err) {
+      if (attempt >= 2) throw err;
+      await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+    }
+  }
+}
+
 const calId = () => encodeURIComponent(process.env.GOOGLE_CALENDAR_ID || "");
 const b64url = (s: string | Buffer) => Buffer.from(s).toString("base64url");
 
@@ -53,14 +65,13 @@ async function accessToken(): Promise<string> {
     "." +
     b64url(JSON.stringify({ iss: sa.client_email, scope: SCOPE, aud, iat: now, exp: now + 3600 }));
   const signature = createSign("RSA-SHA256").update(unsigned).sign(sa.private_key);
-  const res = await fetch(aud, {
+  const res = await fetchRetry(aud, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({
       grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
       assertion: `${unsigned}.${b64url(signature)}`
-    }),
-    signal: AbortSignal.timeout(10_000)
+    })
   });
   const data = (await res.json().catch(() => ({}))) as { access_token?: string; expires_in?: number; error_description?: string };
   if (!res.ok || !data.access_token) throw new Error(`Google auth: ${data.error_description || res.status}`);
@@ -69,11 +80,10 @@ async function accessToken(): Promise<string> {
 }
 
 async function gapi<T>(method: string, path: string, body?: unknown): Promise<{ status: number; data: T | null }> {
-  const res = await fetch(`${API}${path}`, {
+  const res = await fetchRetry(`${API}${path}`, {
     method,
     headers: { Authorization: `Bearer ${await accessToken()}`, "Content-Type": "application/json" },
-    body: body ? JSON.stringify(body) : undefined,
-    signal: AbortSignal.timeout(10_000)
+    body: body ? JSON.stringify(body) : undefined
   });
   if (res.status === 204) return { status: 204, data: null };
   const data = (await res.json().catch(() => null)) as T | null;

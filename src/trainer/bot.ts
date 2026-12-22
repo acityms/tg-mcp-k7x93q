@@ -6,6 +6,7 @@ import {
   busyIntervals,
   createEvent,
   deleteEvent,
+  fetchRetry,
   gcalConfigured,
   getEvent,
   serviceAccountEmail,
@@ -57,11 +58,10 @@ export function trainerConfigured(): boolean {
 async function tg<T = unknown>(method: string, params: Record<string, unknown>): Promise<T> {
   const body: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(params)) if (v !== undefined) body[k] = v;
-  const res = await fetch(`${TELEGRAM_API_BASE}/bot${process.env.TRAINER_BOT_TOKEN}/${method}`, {
+  const res = await fetchRetry(`${TELEGRAM_API_BASE}/bot${process.env.TRAINER_BOT_TOKEN}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(10_000)
+    body: JSON.stringify(body)
   });
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; result?: T; description?: string };
   if (!data.ok) throw new Error(`Trainer bot ${method}: ${data.description ?? res.status}`);
